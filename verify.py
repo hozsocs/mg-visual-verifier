@@ -60,15 +60,16 @@ def compare_pixels(old, new):
         require(mae <= 2.5 and rmse <= 7.5, f"Pixel difference exceeds gate: {mae:.3f}/{rmse:.3f}")
         return {"dimensions":list(a.size),"mae":round(mae,4),"rmse":round(rmse,4),"alpha_max":alpha_max}
 
-def checked_media_once(request, url):
+def checked_media_once(page, url):
     public_url(url, media=True)
-    response = request.get(url, timeout=45000, max_redirects=0)
-    require(response.status == 200 and response.url == url, f"Media HTTP or redirect failure: {url}")
+    response = page.goto(url, wait_until="load", timeout=45000)
+    require(response and response.status == 200 and response.url == url and page.url == url, f"Media HTTP or redirect failure: {url}")
     body = response.body()
     mime = response.headers.get("content-type","").split(";")[0].lower()
     require(len(body) <= 64 * 1024 * 1024, "Media exceeds 64 MiB verifier limit")
     if url.endswith(".webp"):
         require(mime == "image/webp", "WebP MIME mismatch")
+    require(mime in ("image/png","image/jpeg","image/webp"),f"Media MIME is {mime}; bytes={len(body)}")
     with Image.open(io.BytesIO(body)) as img:
         require(img.format in ("PNG","JPEG","WEBP"), "Unexpected raster format")
         if url.endswith(".webp"):
@@ -78,12 +79,12 @@ def checked_media_once(request, url):
     return body, {"url":url,"status":response.status,"mime":mime,"sha256":hashlib.sha256(body).hexdigest(),
                   "size":len(body),"dimensions":dimensions}
 
-def checked_media(request, url):
+def checked_media(page, url):
     # A transient 200 HTML response or interrupted download is not a pass.
     # Retry only the public read; the last failed attempt remains a hard gate.
     for attempt in range(3):
         try:
-            return checked_media_once(request,url)
+            return checked_media_once(page,url)
         except Exception as e:
             print(f"MEDIA_ATTEMPT {attempt+1}/3 {url}: {type(e).__name__}: {e}")
             if attempt==2:
@@ -255,8 +256,9 @@ def main():
             media={}
             blobs={}
             result["media"]=media
+            media_page=ctx.new_page()
             for key in ("old_full","old_thumb","new_full","new_thumb"):
-                blobs[key],media[key]=checked_media(ctx.request,job[key])
+                blobs[key],media[key]=checked_media(media_page,job[key])
             result["pixel_comparison"]={k:compare_pixels(blobs["old_"+k],blobs["new_"+k])
                                         for k in ("full","thumb")}
             ctx.close()
