@@ -60,7 +60,7 @@ def compare_pixels(old, new):
         require(mae <= 2.5 and rmse <= 7.5, f"Pixel difference exceeds gate: {mae:.3f}/{rmse:.3f}")
         return {"dimensions":list(a.size),"mae":round(mae,4),"rmse":round(rmse,4),"alpha_max":alpha_max}
 
-def checked_media(request, url):
+def checked_media_once(request, url):
     public_url(url, media=True)
     response = request.get(url, timeout=45000, max_redirects=0)
     require(response.status == 200 and response.url == url, f"Media HTTP or redirect failure: {url}")
@@ -77,6 +77,18 @@ def checked_media(request, url):
         img.verify()
     return body, {"url":url,"status":response.status,"mime":mime,"sha256":hashlib.sha256(body).hexdigest(),
                   "size":len(body),"dimensions":dimensions}
+
+def checked_media(request, url):
+    # A transient 200 HTML response or interrupted download is not a pass.
+    # Retry only the public read; the last failed attempt remains a hard gate.
+    for attempt in range(3):
+        try:
+            return checked_media_once(request,url)
+        except Exception as e:
+            print(f"MEDIA_ATTEMPT {attempt+1}/3 {url}: {type(e).__name__}: {e}")
+            if attempt==2:
+                raise
+            time.sleep(3*(attempt+1))
 
 def slide_is_clickable(slide):
     return slide.evaluate("""e=>{
@@ -242,9 +254,9 @@ def main():
             ctx=browser.new_context()
             media={}
             blobs={}
+            result["media"]=media
             for key in ("old_full","old_thumb","new_full","new_thumb"):
                 blobs[key],media[key]=checked_media(ctx.request,job[key])
-            result["media"]=media
             result["pixel_comparison"]={k:compare_pixels(blobs["old_"+k],blobs["new_"+k])
                                         for k in ("full","thumb")}
             ctx.close()
