@@ -135,11 +135,35 @@ def check_view(browser, job, size, receipts):
         require(urlparse(page.url).hostname==HOST,"Unexpected navigation")
         widget=page.locator(f'[data-id="{job["widget"]}"]')
         require(widget.count()==1,"Widget not uniquely found")
+        widget.scroll_into_view_if_needed(timeout=30000)
         label=f'{job["position"]} / {job["count"]}'
-        slide=widget.locator(f'.swiper-slide[aria-label="{label}"][data-swiper-slide-index="{job["position"]-1}"]')
-        require(slide.count()==1,"Exact carousel slide not uniquely found")
         stage="old" if job["phase"]=="before" else "new"
         full,thumb=job[stage+"_full"],job[stage+"_thumb"]
+        # Elementor initializes Swiper asynchronously, particularly below the fold.
+        # The exact aria label and link must both match; a missing optional Swiper
+        # index is accepted only with a complete, independently ordered slide list.
+        try:
+            widget.locator(".swiper-slide-active[aria-label]").first.wait_for(state="attached",timeout=45000)
+            slide=widget.locator(f'.swiper-slide[aria-label="{label}"]').filter(
+                has=page.locator(f'a[data-elementor-open-lightbox="yes"][href="{full}"]'))
+            slide.first.wait_for(state="attached",timeout=20000)
+            require(slide.count()==1,"Exact carousel slide not uniquely found")
+            index=slide.get_attribute("data-swiper-slide-index")
+            if index is not None:
+                require(index==str(job["position"]-1),"Swiper index mismatch")
+            else:
+                ordered=widget.locator(".swiper-slide:not(.swiper-slide-duplicate)")
+                require(ordered.count()==job["count"],"Carousel slide count mismatch")
+                require(ordered.nth(job["position"]-1).get_attribute("aria-label")==label,
+                        "Carousel ordinal mismatch")
+        except Exception as e:
+            details=widget.evaluate("""e=>({slides:[...e.querySelectorAll('.swiper-slide')].map(s=>({
+                label:s.getAttribute('aria-label'),index:s.getAttribute('data-swiper-slide-index'),
+                active:s.classList.contains('swiper-slide-active'),
+                target:!!s.querySelector('a[data-elementor-open-lightbox="yes"]')
+            })), initialized:!!e.querySelector('.swiper-initialized')})""")
+            print("CAROUSEL_DIAGNOSTIC",json.dumps(details))
+            raise e
         link=slide.locator("a[data-elementor-open-lightbox='yes']")
         require(link.count()==1,"Lightbox link missing")
         require(link.get_attribute("href")==full,"Unexpected lightbox link")
