@@ -1,0 +1,205 @@
+"""Read-only public-page verification. No WordPress credentials or writes."""
+import hashlib
+import io
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+from PIL import Image, ImageChops, ImageStat
+from playwright.sync_api import sync_playwright
+
+HOST = "mestergeneral.hu"
+ARTIFACT = Path("evidence")
+
+def require(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+def public_url(value, *, media=False):
+    u = urlparse(value)
+    require(u.scheme == "https" and u.hostname == HOST and not u.username
+            and not u.password and not u.port and not u.query and not u.fragment,
+            "URL outside exact public origin")
+    if media:
+        require(u.path.startswith("/wp-content/uploads/") and
+                bool(re.search(r"\.(png|jpe?g|webp)$", u.path, re.I)),
+                "Not a public raster media URL")
+    else:
+        require(not u.path.startswith(("/wp-admin", "/wp-json", "/wp-login")),
+                "Admin routes are prohibited")
+    return value
+
+def validate_job(job):
+    require(set(job) == {"page","widget","position","count","phase","old_full","new_full","old_thumb","new_thumb"},
+            "Unexpected or missing job key")
+    public_url(job["page"])
+    for k in ("old_full","new_full","old_thumb","new_thumb"):
+        public_url(job[k], media=True)
+    require(re.fullmatch(r"[a-z0-9]{7,16}", job["widget"]), "Invalid widget")
+    require(type(job["position"]) is int and type(job["count"]) is int and
+            1 <= job["position"] <= job["count"] <= 250, "Invalid slide scope")
+    require(job["phase"] in ("before","after"), "Invalid phase")
+    for k in ("new_full","new_thumb"):
+        require(job[k].endswith(".webp"), "New target must be WebP")
+    require(job["old_full"] != job["new_full"] and job["old_thumb"] != job["new_thumb"], "Identical URL")
+    return job
+
+def compare_pixels(old, new):
+    with Image.open(io.BytesIO(old)) as a, Image.open(io.BytesIO(new)) as b:
+        require(a.size == b.size, "Original and WebP dimensions differ")
+        require(a.getexif().get(274,1) == b.getexif().get(274,1), "Orientation changed")
+        a, b = a.convert("RGBA"), b.convert("RGBA")
+        d = ImageChops.difference(a,b)
+        stat = ImageStat.Stat(d)
+        alpha_max = d.getchannel("A").getextrema()[1]
+        mae = sum(stat.mean[:3]) / 3
+        rmse = (sum(x*x for x in stat.rms[:3]) / 3)**0.5
+        require(alpha_max == 0, "Alpha channel changed")
+        require(mae <= 2.5 and rmse <= 7.5, f"Pixel difference exceeds gate: {mae:.3f}/{rmse:.3f}")
+        return {"dimensions":list(a.size),"mae":round(mae,4),"rmse":round(rmse,4),"alpha_max":alpha_max}
+
+def checked_media(request, url):
+    public_url(url, media=True)
+    response = request.get(url, timeout=45000, max_redirects=0)
+    require(response.status == 200 and response.url == url, f"Media HTTP or redirect failure: {url}")
+    body = response.body()
+    mime = response.headers.get("content-type","").split(";")[0].lower()
+    require(len(body) <= 64 * 1024 * 1024, "Media exceeds 64 MiB verifier limit")
+    if url.endswith(".webp"):
+        require(mime == "image/webp", "WebP MIME mismatch")
+    with Image.open(io.BytesIO(body)) as img:
+        require(img.format in ("PNG","JPEG","WEBP"), "Unexpected raster format")
+        if url.endswith(".webp"):
+            require(img.format == "WEBP", "WebP file contents mismatch")
+        dimensions = list(img.size)
+        img.verify()
+    return body, {"url":url,"status":response.status,"mime":mime,"sha256":hashlib.sha256(body).hexdigest(),
+                  "size":len(body),"dimensions":dimensions}
+
+def slide_is_clickable(slide):
+    return slide.evaluate("""e=>{
+      const r=e.getBoundingClientRect(), w=e.closest('.swiper') || e.parentElement.parentElement;
+      const b=w.getBoundingClientRect();
+      return e.getAttribute('aria-hidden')!=='true' && !e.hasAttribute('inert')
+        && r.width>0 && r.height>0 && Math.min(r.right,b.right)-Math.max(r.left,b.left) > r.width*.80;
+    }""")
+
+def select_slide(page, widget, slide, job):
+    widget.scroll_into_view_if_needed(timeout=30000)
+    widget.hover(timeout=10000)
+    # The viewport is established BEFORE navigation. Poll aria and visible geometry,
+    # avoid clicking inert slides and wait for actual Swiper transitions.
+    for _ in range(job["count"]+8):
+        if slide_is_clickable(slide):
+            return
+        current = widget.locator(".swiper-slide-active[aria-label]").first
+        label = current.get_attribute("aria-label") or ""
+        m = re.match(r"(\d+)\s*/\s*\d+",label)
+        require(m, "Active slide index missing")
+        number = int(m.group(1))
+        if number == job["position"]:
+            page.wait_for_timeout(250)
+            continue
+        name = "Előző dia" if number > job["position"] else "Következő dia"
+        control = widget.get_by_role("button", name=name, exact=True)
+        require(control.count()==1, f"Unique carousel button not found: {name}")
+        control.click(timeout=10000)
+        page.wait_for_timeout(300)
+    raise AssertionError("Target slide never became active and visible")
+
+def dom_media(locator):
+    return locator.evaluate("""e=>({src:e.currentSrc,w:e.naturalWidth,h:e.naturalHeight,
+       complete:e.complete,visible:e.getBoundingClientRect().width>0})""")
+
+def wait_loaded(locator, timeout=30):
+    end = time.monotonic()+timeout
+    while time.monotonic()<end:
+        info = dom_media(locator)
+        if info["complete"] and info["w"]>0 and info["h"]>0 and info["visible"]:
+            return info
+        time.sleep(.2)
+    raise AssertionError("Image failed to decode visibly")
+
+def check_view(browser, job, size, receipts):
+    width,height=size
+    context = browser.new_context(viewport={"width":width,"height":height},device_scale_factor=1,
+                                  service_workers="block")
+    page = context.new_page()
+    prefix=f"{job['phase']}-{width}"
+    try:
+        # Page is public and the verifier never signs in or submits anything.
+        resp=page.goto(job["page"],wait_until="domcontentloaded",timeout=60000)
+        require(resp and resp.status==200, "Page HTTP failed")
+        require(urlparse(page.url).hostname==HOST,"Unexpected navigation")
+        widget=page.locator(f'[data-id="{job["widget"]}"]')
+        require(widget.count()==1,"Widget not uniquely found")
+        label=f'{job["position"]} / {job["count"]}'
+        slide=widget.locator(f'.swiper-slide[aria-label="{label}"][data-swiper-slide-index="{job["position"]-1}"]')
+        require(slide.count()==1,"Exact carousel slide not uniquely found")
+        stage="old" if job["phase"]=="before" else "new"
+        full,thumb=job[stage+"_full"],job[stage+"_thumb"]
+        link=slide.locator("a[data-elementor-open-lightbox='yes']")
+        require(link.count()==1,"Lightbox link missing")
+        require(link.get_attribute("href")==full,"Unexpected lightbox link")
+        select_slide(page,widget,slide,job)
+        img=slide.locator("img.swiper-slide-image")
+        require(img.count()==1,"Thumbnail missing")
+        thumb_dom=wait_loaded(img)
+        require(thumb_dom["src"]==thumb,"Unexpected displayed thumbnail")
+        require([thumb_dom["w"],thumb_dom["h"]]==receipts[stage+"_thumb"]["dimensions"],"Thumbnail dimensions mismatch")
+        caption=slide.locator("figcaption").inner_text() if slide.locator("figcaption").count()==1 else ""
+        require(bool(caption.strip()),"Caption missing")
+        slide.screenshot(path=str(ARTIFACT/f"{prefix}-gallery.png"),timeout=15000)
+        require(slide_is_clickable(slide),"Slide moved before lightbox click")
+        link.click(timeout=15000)
+        lightbox=page.locator(".elementor-lightbox:visible")
+        lightbox.wait_for(state="visible",timeout=20000)
+        actual=lightbox.locator(f'img[src="{full}"]:visible')
+        actual.first.wait_for(state="visible",timeout=20000)
+        full_dom=wait_loaded(actual.first)
+        require(full_dom["src"]==full,"Unexpected lightbox image")
+        require([full_dom["w"],full_dom["h"]]==receipts[stage+"_full"]["dimensions"],"Lightbox dimensions mismatch")
+        actual.first.screenshot(path=str(ARTIFACT/f"{prefix}-lightbox.png"),timeout=20000)
+        page.screenshot(path=str(ARTIFACT/f"{prefix}-viewport.png"),timeout=15000)
+        return {"width":width,"height":height,"page":page.url,"caption":caption,
+                "thumb":thumb_dom,"full":full_dom,"status":"passed"}
+    except Exception:
+        try: page.screenshot(path=str(ARTIFACT/f"{prefix}-failure.png"),timeout=5000)
+        except Exception: pass
+        raise
+    finally:
+        context.close()
+
+def main():
+    ARTIFACT.mkdir(exist_ok=True)
+    result={"passed":False,"views":[]}
+    try:
+        job=validate_job(json.loads(Path(sys.argv[1] if len(sys.argv)>1 else "job.json").read_text()))
+        result["job"]=job
+        with sync_playwright() as p:
+            browser=p.chromium.launch(headless=True)
+            ctx=browser.new_context()
+            media={}
+            blobs={}
+            for key in ("old_full","old_thumb","new_full","new_thumb"):
+                blobs[key],media[key]=checked_media(ctx.request,job[key])
+            result["media"]=media
+            result["pixel_comparison"]={k:compare_pixels(blobs["old_"+k],blobs["new_"+k])
+                                        for k in ("full","thumb")}
+            ctx.close()
+            for size in [(1366,936),(320,740)]:
+                result["views"].append(check_view(browser,job,size,media))
+            browser.close()
+        require(result["views"][0]["caption"]==result["views"][1]["caption"],"Viewport captions differ")
+        result["passed"]=True
+    except Exception as e:
+        result["error"]=str(e)[:1000]
+    finally:
+        (ARTIFACT/"receipt.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+        print(json.dumps(result,ensure_ascii=False,indent=2))
+    return 0 if result["passed"] else 1
+
+if __name__=="__main__":
+    sys.exit(main())
