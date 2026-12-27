@@ -86,28 +86,52 @@ def slide_is_clickable(slide):
         && r.width>0 && r.height>0 && Math.min(r.right,b.right)-Math.max(r.left,b.left) > r.width*.80;
     }""")
 
+def rendered_caption(slide):
+    return slide.evaluate("""e=>{
+      const c=e.querySelector('figcaption,.elementor-image-carousel-caption,.swiper-slide-caption');
+      if(!c) return '';
+      const r=c.getBoundingClientRect(), swiper=e.closest('.swiper') || e.parentElement.parentElement;
+      const b=swiper.getBoundingClientRect(), cs=getComputedStyle(c);
+      if(cs.display==='none'||cs.visibility!=='visible'||Number(cs.opacity)<.5
+         ||r.width<=0||r.height<=0|| Math.min(r.right,b.right)-Math.max(r.left,b.left)<r.width*.8)
+          return '';
+      return (c.innerText||'').trim();
+    }""")
+
 def select_slide(page, widget, slide, job):
     widget.scroll_into_view_if_needed(timeout=30000)
     widget.hover(timeout=10000)
-    # The viewport is established BEFORE navigation. Poll aria and visible geometry,
-    # avoid clicking inert slides and wait for actual Swiper transitions.
+    # This site's three-up desktop carousel styles the center slide rather
+    # than Swiper's active (left-most) slide. Use rendered caption as evidence.
+    page.wait_for_timeout(800)
     for _ in range(job["count"]+8):
-        if slide.evaluate("e=>e.classList.contains('swiper-slide-active')") and slide_is_clickable(slide):
+        if slide_is_clickable(slide) and rendered_caption(slide):
             return
-        current = widget.locator(".swiper-slide-active[aria-label]").first
-        label = current.get_attribute("aria-label") or ""
-        m = re.match(r"(\d+)\s*/\s*\d+",label)
-        require(m, "Active slide index missing")
-        number = int(m.group(1))
-        if number == job["position"]:
-            page.wait_for_timeout(250)
+        centers=widget.locator(".swiper-slide[aria-label]").evaluate_all("""ss=>ss.flatMap(e=>{
+          const c=e.querySelector('figcaption,.elementor-image-carousel-caption,.swiper-slide-caption');
+          if(!c) return [];
+          const r=c.getBoundingClientRect(), sw=e.closest('.swiper')||e.parentElement.parentElement;
+          const b=sw.getBoundingClientRect(), cs=getComputedStyle(c);
+          if(cs.display==='none'||cs.visibility!=='visible'||Number(cs.opacity)<.5
+             ||r.width<=0||r.height<=0|| Math.min(r.right,b.right)-Math.max(r.left,b.left)<r.width*.8
+             ||!(c.innerText||'').trim()) return [];
+          return [e.getAttribute('aria-label')];
+        })""")
+        if len(centers)!=1:
+            page.wait_for_timeout(500)
             continue
-        name = "Előző dia" if number > job["position"] else "Következő dia"
-        control = widget.get_by_role("button", name=name, exact=True)
-        require(control.count()==1, f"Unique carousel button not found: {name}")
+        m=re.fullmatch(r"(\d+)\s*/\s*(\d+)",centers[0])
+        require(m and int(m.group(2))==job["count"],"Rendered caption slide index missing")
+        number=int(m.group(1))
+        if number == job["position"]:
+            page.wait_for_timeout(500)
+            continue
+        name="Előző dia" if number>job["position"] else "Következő dia"
+        control=widget.get_by_role("button",name=name,exact=True)
+        require(control.count()==1,f"Unique carousel button not found: {name}")
         control.click(timeout=10000)
-        page.wait_for_timeout(300)
-    raise AssertionError("Target slide never became active and visible")
+        page.wait_for_timeout(850)
+    raise AssertionError("Target image and caption never became visibly centered")
 
 def dom_media(locator):
     return locator.evaluate("""e=>({src:e.currentSrc,w:e.naturalWidth,h:e.naturalHeight,
@@ -180,8 +204,7 @@ def check_view(browser, job, size, receipts):
         thumb_dom=wait_loaded(img)
         require(thumb_dom["src"]==thumb,"Unexpected displayed thumbnail")
         require([thumb_dom["w"],thumb_dom["h"]]==receipts[stage+"_thumb"]["dimensions"],"Thumbnail dimensions mismatch")
-        caption_el=slide.locator("figcaption,.elementor-image-carousel-caption,.swiper-slide-caption")
-        caption=" ".join(caption_el.all_inner_texts()).strip()
+        caption=rendered_caption(slide)
         if not caption:
             print("CAPTION_DIAGNOSTIC",slide.evaluate("""e=>({slide:e.outerHTML.slice(0,6000),
                 visibleCaptions:[...e.closest('[data-id]').querySelectorAll('[class*="caption"],figcaption')]
