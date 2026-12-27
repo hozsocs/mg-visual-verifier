@@ -92,7 +92,7 @@ def select_slide(page, widget, slide, job):
     # The viewport is established BEFORE navigation. Poll aria and visible geometry,
     # avoid clicking inert slides and wait for actual Swiper transitions.
     for _ in range(job["count"]+8):
-        if slide_is_clickable(slide):
+        if slide.evaluate("e=>e.classList.contains('swiper-slide-active')") and slide_is_clickable(slide):
             return
         current = widget.locator(".swiper-slide-active[aria-label]").first
         label = current.get_attribute("aria-label") or ""
@@ -136,6 +136,13 @@ def check_view(browser, job, size, receipts):
         widget=page.locator(f'[data-id="{job["widget"]}"]')
         require(widget.count()==1,"Widget not uniquely found")
         widget.scroll_into_view_if_needed(timeout=30000)
+        # Reject optional cookies in this isolated browser context only.
+        reject=page.get_by_role("button",name="Mind elutasítása",exact=True)
+        try:
+            reject.wait_for(state="visible",timeout=6000)
+            reject.click(timeout=10000)
+        except Exception:
+            if reject.is_visible(): raise
         label=f'{job["position"]} / {job["count"]}'
         stage="old" if job["phase"]=="before" else "new"
         full,thumb=job[stage+"_full"],job[stage+"_thumb"]
@@ -173,7 +180,12 @@ def check_view(browser, job, size, receipts):
         thumb_dom=wait_loaded(img)
         require(thumb_dom["src"]==thumb,"Unexpected displayed thumbnail")
         require([thumb_dom["w"],thumb_dom["h"]]==receipts[stage+"_thumb"]["dimensions"],"Thumbnail dimensions mismatch")
-        caption=slide.locator("figcaption").inner_text() if slide.locator("figcaption").count()==1 else ""
+        caption_el=slide.locator("figcaption,.elementor-image-carousel-caption,.swiper-slide-caption")
+        caption=" ".join(caption_el.all_inner_texts()).strip()
+        if not caption:
+            print("CAPTION_DIAGNOSTIC",slide.evaluate("""e=>({slide:e.outerHTML.slice(0,6000),
+                visibleCaptions:[...e.closest('[data-id]').querySelectorAll('[class*="caption"],figcaption')]
+                .filter(x=>x.getBoundingClientRect().width>0).map(x=>({cls:x.className,text:x.innerText})).slice(0,70)})"""))
         require(bool(caption.strip()),"Caption missing")
         slide.screenshot(path=str(ARTIFACT/f"{prefix}-gallery.png"),timeout=15000)
         require(slide_is_clickable(slide),"Slide moved before lightbox click")
