@@ -23,16 +23,20 @@ def candidate(row):
     m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", row["label"] or "")
     if not m or int(m.group(2)) != COUNT: return None
     pos = int(m.group(1))
-    full, thumb = row["full"], row["thumb"]
-    if not full or not thumb: return None
-    try:
-        verify.public_url(full, media=True)
-        verify.public_url(thumb, media=True)
+    full = row["full"]
+    if not full: return None
+    try: verify.public_url(full, media=True)
     except Exception: return None
     prefix = "https://mestergeneral.hu/wp-content/uploads/2026/12/"
-    if not full.startswith(prefix+"BNA-") or not thumb.startswith(prefix+"BNA-"): return None
+    if not full.startswith(prefix+"BNA-"): return None
     match = re.fullmatch(r"(.+?)(?:-scaled)?\.png", full)
-    if not match or not re.fullmatch(re.escape(match.group(1))+r"-1024x\d+\.png", thumb): return None
+    if not match: return None
+    thumbs = set(t for t in (row.get("thumbs") or [row.get("thumb")]) if isinstance(t,str)
+                 and re.fullmatch(re.escape(match.group(1))+r"-1024x\d+\.png", t))
+    if len(thumbs)!=1: return None
+    thumb=next(iter(thumbs))
+    try: verify.public_url(thumb, media=True)
+    except Exception: return None
     job = dict(page=PAGE, widget=WIDGET, position=pos, count=COUNT, phase="before",
                old_full=full,new_full=full[:-4]+".webp",old_thumb=thumb,new_thumb=thumb[:-4]+".webp")
     try: return verify.validate_job(job)
@@ -64,8 +68,11 @@ def discover():
         rows=w.locator(".swiper-slide[aria-label]").evaluate_all("""ss=>ss.map(e=>{
           const a=e.querySelector('a[data-elementor-open-lightbox="yes"]');
           const im=e.querySelector('img.swiper-slide-image');
-          return {label:e.getAttribute('aria-label'),full:a?a.href:null,
-                  thumb:im?(im.currentSrc||im.src):null};
+          const raw=im?[im.currentSrc,im.src,im.getAttribute('src'),
+                   im.getAttribute('data-src'),im.getAttribute('data-lazy-src'),
+                   ...[im.getAttribute('srcset'),im.getAttribute('data-srcset'),im.getAttribute('data-lazy-srcset')].flatMap(v=>(v||'').split(',').map(x=>x.trim().split(/\\s+/)[0]))]:[];
+          const thumbs=raw.filter(Boolean).flatMap(x=>{try{return [new URL(x,document.baseURI).href]}catch{return []}});
+          return {label:e.getAttribute('aria-label'),full:a?a.href:null,thumbs};
         })""")
         jobs={}
         for row in rows:
@@ -88,7 +95,7 @@ def discover():
             try: return parsedate_to_datetime(item[0]).timestamp()
             except Exception: return 0
         published.sort(key=lambda i:(stamp(i),i[1]["position"]),reverse=True)
-        return [j for _,j in published],len(rows),len(jobs)
+        return [j for _,j in published],len(rows),list(jobs.values())
 
 def main():
     OUTPUT.mkdir(exist_ok=True)
@@ -96,7 +103,7 @@ def main():
     ret=1
     try:
         jobs,rows,candidates=discover()
-        report.update(slides_observed=rows,png_candidates=candidates,published_candidates=len(jobs))
+        report.update(slides_observed=rows,png_candidates=len(candidates),candidate_jobs=candidates,published_candidates=len(jobs))
         # Run the known job on the initial push if no pending published PNG exists.
         # The scheduled run never repeatedly tests a completed case just for a pass.
         if not jobs and os.environ.get("DISCOVERY_SMOKE")=="1":
