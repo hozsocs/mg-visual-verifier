@@ -62,7 +62,8 @@ def discover():
         r = page.goto(PAGE, wait_until="domcontentloaded",timeout=60000)
         verify.require(r and r.status==200 and page.url==PAGE,"Public gallery unavailable")
         w=page.locator(f'[data-id="{WIDGET}"]')
-        verify.require(w.count()==1,"Widget not unique")
+        w.first.wait_for(state="attached",timeout=45000)
+        verify.require(w.count()==1,f"Widget not unique: {w.count()}")
         w.scroll_into_view_if_needed(timeout=30000)
         w.locator(".swiper-slide-active[aria-label]").first.wait_for(state="attached",timeout=45000)
         rows=w.locator(".swiper-slide[aria-label]").evaluate_all("""ss=>ss.map(e=>{
@@ -102,7 +103,15 @@ def main():
     report={"scope":"public BNA gallery only","passed":False,"jobs":[]}
     ret=1
     try:
-        jobs,rows,candidates=discover()
+        import time
+        for attempt in range(2):
+            try:
+                jobs,rows,candidates=discover()
+                break
+            except Exception as e:
+                report.setdefault("read_attempt_errors",[]).append(str(e)[:400])
+                if attempt==1: raise
+                time.sleep(4)
         report.update(slides_observed=rows,png_candidates=len(candidates),candidate_jobs=candidates,published_candidates=len(jobs))
         # Run the known job on the initial push if no pending published PNG exists.
         # The scheduled run never repeatedly tests a completed case just for a pass.
