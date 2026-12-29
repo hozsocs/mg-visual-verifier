@@ -84,27 +84,48 @@ def available(ctx, url):
             r.dispose()
     except Exception: return None
 
-def discover(watches):
+def diagnostic(page, response, attempt, failed):
+    data={"http_status":response.status if response else None,"failed":failed}
+    try:
+        # Capture only the expected public gallery, never a private or redirected page.
+        data["final_url"]=page.url.split("?")[0].split("#")[0]
+        if page.url == PAGE:
+            data["title"]=page.title()[:200]
+            data["widget_count"]=page.locator(f'[data-id="{WIDGET}"]').count()
+            data["wrappers"]=page.locator(".mg-project-gallery-carousel").evaluate_all("""els=>els.map(e=>({id:e.getAttribute('data-id'),group:e.getAttribute('data-group'),lightbox_groups:[...new Set([...e.querySelectorAll('[data-elementor-lightbox-slideshow]')].map(a=>a.getAttribute('data-elementor-lightbox-slideshow')))],labels:[...new Set([...e.querySelectorAll('.swiper-slide[aria-label]')].map(s=>s.getAttribute('aria-label')))]}))""")
+            if failed:
+                page.screenshot(path=str(OUTPUT/f"attempt-{attempt}-failure.png"),timeout=10000)
+    except Exception as e:
+        data["diagnostic_error"]=str(e)[:300]
+    (OUTPUT/f"attempt-{attempt}-dom.json").write_text(json.dumps(data,ensure_ascii=False,indent=2))
+
+def discover(watches, attempt):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         ctx = browser.new_context(viewport={"width":1366,"height":936}, service_workers="block")
         page = ctx.new_page()
-        r = page.goto(PAGE, wait_until="domcontentloaded",timeout=60000)
-        verify.require(r and r.status==200 and page.url==PAGE,"Public gallery unavailable")
-        w=page.locator(f'[data-id="{WIDGET}"]')
-        w.first.wait_for(state="attached",timeout=45000)
-        verify.require(w.count()==1,f"Widget not unique: {w.count()}")
-        w.scroll_into_view_if_needed(timeout=30000)
-        w.locator(".swiper-slide-active[aria-label]").first.wait_for(state="attached",timeout=45000)
-        rows=w.locator(".swiper-slide[aria-label]").evaluate_all("""ss=>ss.map(e=>{
-          const a=e.querySelector('a[data-elementor-open-lightbox="yes"]');
-          const im=e.querySelector('img.swiper-slide-image');
-          const raw=im?[im.currentSrc,im.src,im.getAttribute('src'),
-                   im.getAttribute('data-src'),im.getAttribute('data-lazy-src'),
-                   ...[im.getAttribute('srcset'),im.getAttribute('data-srcset'),im.getAttribute('data-lazy-srcset')].flatMap(v=>(v||'').split(',').map(x=>x.trim().split(/\\s+/)[0]))]:[];
-          const thumbs=raw.filter(Boolean).flatMap(x=>{try{return [new URL(x,document.baseURI).href]}catch{return []}});
-          return {label:e.getAttribute('aria-label'),full:a?a.href:null,thumbs};
-        })""")
+        r=None
+        try:
+            r = page.goto(PAGE, wait_until="domcontentloaded",timeout=60000)
+            verify.require(r and r.status==200 and page.url==PAGE,"Public gallery unavailable")
+            w=page.locator(f'[data-id="{WIDGET}"]')
+            w.first.wait_for(state="attached",timeout=45000)
+            verify.require(w.count()==1,f"Widget not unique: {w.count()}")
+            w.scroll_into_view_if_needed(timeout=30000)
+            w.locator(".swiper-slide-active[aria-label]").first.wait_for(state="attached",timeout=45000)
+            rows=w.locator(".swiper-slide[aria-label]").evaluate_all("""ss=>ss.map(e=>{
+              const a=e.querySelector('a[data-elementor-open-lightbox="yes"]');
+              const im=e.querySelector('img.swiper-slide-image');
+              const raw=im?[im.currentSrc,im.src,im.getAttribute('src'),
+                       im.getAttribute('data-src'),im.getAttribute('data-lazy-src'),
+                       ...[im.getAttribute('srcset'),im.getAttribute('data-srcset'),im.getAttribute('data-lazy-srcset')].flatMap(v=>(v||'').split(',').map(x=>x.trim().split(/\\s+/)[0]))]:[];
+              const thumbs=raw.filter(Boolean).flatMap(x=>{try{return [new URL(x,document.baseURI).href]}catch{return []}});
+              return {label:e.getAttribute('aria-label'),full:a?a.href:null,thumbs};
+            })""")
+        except Exception:
+            diagnostic(page,r,attempt,True)
+            raise
+        diagnostic(page,r,attempt,False)
         jobs={}
         for row in rows:
             j=candidate(row)
@@ -112,7 +133,12 @@ def discover(watches):
                 pos=j["position"]
                 if pos in jobs and jobs[pos]!=j: raise AssertionError("Conflicting public slide identity")
                 jobs[pos]=j
-        verify.require(len(rows)>=COUNT,"Incomplete public carousel")
+        labels=set()
+        for row in rows:
+            m=re.fullmatch(r"(\d+)\s*/\s*(\d+)",row["label"] or "")
+            verify.require(m and int(m.group(2))==COUNT,"Unexpected carousel label")
+            labels.add(int(m.group(1)))
+        verify.require(labels==set(range(1,COUNT+1)),"Incomplete public carousel")
         watch_states=[]
         for w in watches:
             j=w['job']; phase=watch_phase(rows,j)
@@ -143,7 +169,7 @@ def main():
         watches=load_watch()
         for attempt in range(2):
             try:
-                jobs,rows,candidates,watch_states=discover(watches)
+                jobs,rows,candidates,watch_states=discover(watches, attempt+1)
                 break
             except Exception as e:
                 report.setdefault("read_attempt_errors",[]).append(str(e)[:400])
@@ -152,10 +178,12 @@ def main():
         report.update(slides_observed=rows,png_candidates=len(candidates),candidate_jobs=candidates,published_candidates=len(jobs),watch=watch_states)
         # Prioritize the exact native family. Never infer after success from absence of a PNG.
         selected=[s["job"] for s in watch_states if s["state"]=="ready_to_verify"]
-        jobs=selected+[j for j in jobs if j["position"] not in {s["position"] for s in watch_states}]
+        # While an exact family is watched, do not let an unrelated candidate
+        # cause its otherwise successful verification to fail or repeat old tests.
+        jobs=selected if watches else jobs
         # Run the known job on the initial push if no pending published PNG exists.
         # The scheduled run never repeatedly tests a completed case just for a pass.
-        if not jobs and os.environ.get("DISCOVERY_SMOKE")=="1":
+        if not watches and not jobs and os.environ.get("DISCOVERY_SMOKE")=="1":
             jobs=[verify.validate_job(json.loads(Path("job.json").read_text()))]
             report["mode"]="smoke_explicit"
         else:
@@ -183,7 +211,7 @@ def main():
                     entry["passed"]=False
             report["jobs"].append(entry)
         report["passed"]=all(x["passed"] for x in report["jobs"])
-        report["result"]=("verified_candidates" if report["passed"] else "verification_failed") if report["jobs"] else "no_published_candidate"
+        report["result"]=("verified_candidates" if report["passed"] else "verification_failed") if report["jobs"] else ("waiting_for_watched_publication" if watches else "no_published_candidate")
         ret=0 if report["passed"] else 1
     except Exception as e:
         report["result"]="failed";report["error"]=str(e)[:1000]

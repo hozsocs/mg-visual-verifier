@@ -1,31 +1,16 @@
 [
   {
-    "family_id": 6914,
+    "family_id": 6916,
     "job": {
       "page": "https://mestergeneral.hu/bnaresidence/galeria/",
       "widget": "a31f2c09",
-      "position": 16,
+      "position": 20,
       "count": 54,
       "phase": "before",
-      "old_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-03-scaled.png",
-      "new_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-03-scaled.webp",
-      "old_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-03-1024x764.png",
-      "new_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-03-1024x764.webp"
-    },
-    "before_run": 52558774248
-  },
-  {
-    "family_id": 6915,
-    "job": {
-      "page": "https://mestergeneral.hu/bnaresidence/galeria/",
-      "widget": "a31f2c09",
-      "position": 22,
-      "count": 54,
-      "phase": "before",
-      "old_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B04-mood-01-scaled.png",
-      "new_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B04-mood-01-scaled.webp",
-      "old_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B04-mood-01-1024x766.png",
-      "new_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B04-mood-01-1024x766.webp"
+      "old_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-07-scaled.png",
+      "new_full": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-07-scaled.webp",
+      "old_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-07-1024x452.png",
+      "new_thumb": "https://mestergeneral.hu/wp-content/uploads/2026/12/BNA-B03-mood-07-1024x452.webp"
     }
   }
 ]
