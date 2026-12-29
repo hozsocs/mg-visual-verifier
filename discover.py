@@ -12,12 +12,42 @@ from pathlib import Path
 from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
 import verify
+import pair_evidence
 
 PAGE = "https://mestergeneral.hu/bnaresidence/galeria/"
 WIDGET = "a31f2c09"
 COUNT = 54
 OUTPUT = Path("auto-evidence")
 MAX_JOBS = 3
+WATCH_FILE = Path("watch.json")
+
+
+def load_watch():
+    if not WATCH_FILE.exists(): return []
+    watches=json.loads(WATCH_FILE.read_text())
+    verify.require(isinstance(watches,list) and len(watches)<=2,"Watch list limit exceeded")
+    used=set()
+    for w in watches:
+        verify.require(set(w)<= {"family_id","job","before_run"} and {"family_id","job"}<=set(w),"Invalid watch entry")
+        verify.require(type(w["family_id"]) is int and w["family_id"]>0,"Invalid family ID")
+        j=verify.validate_job(w["job"])
+        verify.require(j["page"]==PAGE and j["widget"]==WIDGET and j["count"]==COUNT and j["phase"]=="before","Watch scope mismatch")
+        verify.require(j["position"] not in used,"Duplicate watch position")
+        used.add(j["position"])
+        if "before_run" in w: verify.require(type(w["before_run"]) is int and w["before_run"]>0,"Invalid before run")
+    return watches
+
+
+def watch_phase(rows,j):
+    matches=set(); fulls=set()
+    for r in rows:
+        m=re.fullmatch(r"(\d+)\s*/\s*(\d+)",r["label"] or "")
+        if not m or (int(m.group(1)),int(m.group(2)))!=(j["position"],j["count"]): continue
+        if r["full"]: fulls.add(r["full"])
+        for stage,phase in (("old","before"),("new","after")):
+            if r["full"]==j[stage+"_full"] and j[stage+"_thumb"] in (r.get("thumbs") or []): matches.add(phase)
+    verify.require(len(matches)==1 and len(fulls)==1,"Exact watch slide not uniquely identified")
+    return next(iter(matches))
 
 def candidate(row):
     m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", row["label"] or "")
@@ -54,7 +84,7 @@ def available(ctx, url):
             r.dispose()
     except Exception: return None
 
-def discover():
+def discover(watches):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         ctx = browser.new_context(viewport={"width":1366,"height":936}, service_workers="block")
@@ -83,6 +113,12 @@ def discover():
                 if pos in jobs and jobs[pos]!=j: raise AssertionError("Conflicting public slide identity")
                 jobs[pos]=j
         verify.require(len(rows)>=COUNT,"Incomplete public carousel")
+        watch_states=[]
+        for w in watches:
+            j=w['job']; phase=watch_phase(rows,j)
+            ready=bool(available(ctx,j['new_full']) and available(ctx,j['new_thumb']))
+            verify.require(phase!='after' or ready,'Live WebP watch target not available')
+            watch_states.append({'family_id':w['family_id'],'position':j['position'],'phase':phase,'state':'ready_to_verify' if ready else 'waiting_publish','job':dict(j,phase=phase)})
         published=[]
         for j in jobs.values():
             full=available(ctx,j["new_full"])
@@ -96,7 +132,7 @@ def discover():
             try: return parsedate_to_datetime(item[0]).timestamp()
             except Exception: return 0
         published.sort(key=lambda i:(stamp(i),i[1]["position"]),reverse=True)
-        return [j for _,j in published],len(rows),list(jobs.values())
+        return [j for _,j in published],len(rows),list(jobs.values()),watch_states
 
 def main():
     OUTPUT.mkdir(exist_ok=True)
@@ -104,15 +140,19 @@ def main():
     ret=1
     try:
         import time
+        watches=load_watch()
         for attempt in range(2):
             try:
-                jobs,rows,candidates=discover()
+                jobs,rows,candidates,watch_states=discover(watches)
                 break
             except Exception as e:
                 report.setdefault("read_attempt_errors",[]).append(str(e)[:400])
                 if attempt==1: raise
                 time.sleep(4)
-        report.update(slides_observed=rows,png_candidates=len(candidates),candidate_jobs=candidates,published_candidates=len(jobs))
+        report.update(slides_observed=rows,png_candidates=len(candidates),candidate_jobs=candidates,published_candidates=len(jobs),watch=watch_states)
+        # Prioritize the exact native family. Never infer after success from absence of a PNG.
+        selected=[s["job"] for s in watch_states if s["state"]=="ready_to_verify"]
+        jobs=selected+[j for j in jobs if j["position"] not in {s["position"] for s in watch_states}]
         # Run the known job on the initial push if no pending published PNG exists.
         # The scheduled run never repeatedly tests a completed case just for a pass.
         if not jobs and os.environ.get("DISCOVERY_SMOKE")=="1":
@@ -129,11 +169,21 @@ def main():
             sys.argv=["verify.py",str(filename)]
             rc=verify.main()
             receipt=json.loads((dest/"receipt.json").read_text())
-            report["jobs"].append({"position":j["position"],"phase":j["phase"],"job":j,
-                                   "passed":rc==0 and receipt.get("passed") is True,
-                                   "receipt":str(dest/"receipt.json")})
+            entry={"position":j["position"],"phase":j["phase"],"job":j,
+                   "passed":rc==0 and receipt.get("passed") is True,
+                   "receipt":str(dest/"receipt.json")}
+            w=next((x for x in watches if x["job"]["position"]==j["position"]),None)
+            if w:
+                entry["family_id"]=w["family_id"]
+            if w and j["phase"]=="after" and entry["passed"]:
+                try:
+                    entry["paired_evidence"]=pair_evidence.pair_after(dest,w)
+                except Exception as e:
+                    entry["paired_evidence"]={"passed":False,"error":str(e)[:1000]}
+                    entry["passed"]=False
+            report["jobs"].append(entry)
         report["passed"]=all(x["passed"] for x in report["jobs"])
-        report["result"]="verified_candidates" if report["jobs"] else "no_published_candidate"
+        report["result"]=("verified_candidates" if report["passed"] else "verification_failed") if report["jobs"] else "no_published_candidate"
         ret=0 if report["passed"] else 1
     except Exception as e:
         report["result"]="failed";report["error"]=str(e)[:1000]
