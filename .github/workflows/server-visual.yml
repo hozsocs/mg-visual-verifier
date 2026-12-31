@@ -1,0 +1,64 @@
+name: Server requested exact gallery evidence
+run-name: MG visual ${{ inputs.nonce }}
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        required: true
+        type: string
+      before_run:
+        required: false
+        type: string
+      before_nonce:
+        required: false
+        type: string
+      job:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: mg-gallery-visual
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright pillow
+      - run: python -m playwright install --with-deps chromium
+      - name: Validate dispatch and inspect all slide labels in both views
+        env:
+          EXACT_JOB: ${{ inputs.job }}
+          EXACT_NONCE: ${{ inputs.nonce }}
+          BEFORE_RUN: ${{ inputs.before_run }}
+          BEFORE_NONCE: ${{ inputs.before_nonce }}
+        run: python server_verify.py
+      - name: Exact screenshot pair for after phase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_RUN: ${{ inputs.before_run }}
+          BEFORE_NONCE: ${{ inputs.before_nonce }}
+        run: |
+          if python -c 'import json;raise SystemExit(0 if json.load(open("dispatch-job.json"))["phase"]=="after" else 1)'; then
+            python bridge_pair.py evidence "$BEFORE_RUN" "$BEFORE_NONCE" "$GITHUB_SHA"
+          else
+            test -z "$BEFORE_RUN" && test -z "$BEFORE_NONCE"
+          fi
+      - name: Manifest from exact successful evidence
+        env:
+          EXACT_NONCE: ${{ inputs.nonce }}
+        run: python bridge_manifest.py evidence "$EXACT_NONCE" "$GITHUB_RUN_ID" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mg-server-visual-evidence
+          path: evidence/
+          retention-days: 3
+          if-no-files-found: error
